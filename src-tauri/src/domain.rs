@@ -10,6 +10,33 @@ pub enum TaskState {
     Deleted,
 }
 
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Later => "later",
+            Self::Today => "today",
+            Self::Parking => "parking",
+            Self::Done => "done",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+impl TryFrom<&str> for TaskState {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "later" => Ok(Self::Later),
+            "today" => Ok(Self::Today),
+            "parking" => Ok(Self::Parking),
+            "done" => Ok(Self::Done),
+            "deleted" => Ok(Self::Deleted),
+            _ => Err(format!("unknown task state: {value}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionPhase {
@@ -20,6 +47,20 @@ pub enum DecisionPhase {
     Recovery,
     Manual,
     Undo,
+}
+
+impl DecisionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Onboarding => "onboarding",
+            Self::Morning => "morning",
+            Self::Midday => "midday",
+            Self::Evening => "evening",
+            Self::Recovery => "recovery",
+            Self::Manual => "manual",
+            Self::Undo => "undo",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

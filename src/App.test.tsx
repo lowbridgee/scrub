@@ -1,13 +1,16 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { MemoryRepository, resetRepositoryForTests, setRepositoryForTests } from './storage';
+import type { TaskState, TransitionOptions } from './types';
 
 describe('Scrub UI', () => {
   beforeEach(() => {
     localStorage.clear();
     resetRepositoryForTests();
   });
+
+  afterEach(() => { vi.useRealTimers(); });
 
   it('does not strand a first-time user in an empty Today and reaches Morning', async () => {
     render(<App />);
@@ -46,5 +49,54 @@ describe('Scrub UI', () => {
     render(<App />);
     expect(await screen.findByText('Scrub を開けませんでした')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'もう一度試す' })).toBeInTheDocument();
+  });
+
+  it('serializes rapid Morning decisions and ignores held-key repeats', async () => {
+    const repo = new MemoryRepository();
+    await repo.setSetting('onboarding_complete', 'true');
+    await repo.addTask('One decision only', 'later');
+    const original = repo.transitionTask.bind(repo);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    repo.transitionTask = vi.fn(async (id: string, state: TaskState, options: TransitionOptions) => {
+      await gate;
+      return original(id, state, options);
+    });
+    setRepositoryForTests(repo);
+    render(<App />);
+    expect(await screen.findByText('One decision only')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: '1' });
+    fireEvent.keyDown(window, { key: '1' });
+    fireEvent.keyDown(window, { key: '1', repeat: true });
+    expect(repo.transitionTask).toHaveBeenCalledOnce();
+    release();
+    expect(await screen.findByText('Scrub complete')).toBeInTheDocument();
+  });
+
+  it('keeps a visible error when a post-boot mutation fails', async () => {
+    const repo = new MemoryRepository();
+    await repo.setSetting('onboarding_complete', 'true');
+    await repo.addTask('Cannot save', 'later');
+    repo.transitionTask = vi.fn(async () => { throw new Error('disk full'); });
+    setRepositoryForTests(repo);
+    render(<App />);
+    expect(await screen.findByText('Cannot save')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: '1' });
+    expect((await screen.findAllByRole('alert'))[0]).toHaveTextContent('disk full');
+    expect(screen.getByText('Cannot save')).toBeInTheDocument();
+  });
+
+  it('reloads the daily flow after midnight when the app regains focus', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 7, 25, 23, 59));
+    const repo = new MemoryRepository();
+    await repo.setSetting('onboarding_complete', 'true');
+    await repo.completeSession('2026-08-25', 'morning');
+    setRepositoryForTests(repo);
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Today' })).toBeInTheDocument();
+    vi.setSystemTime(new Date(2026, 7, 26, 0, 1));
+    window.dispatchEvent(new Event('focus'));
+    expect(await screen.findByRole('heading', { name: 'Morning Scrub' })).toBeInTheDocument();
   });
 });

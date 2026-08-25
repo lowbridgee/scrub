@@ -28,13 +28,19 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version-file: .node-version
           cache: npm
 
-      - name: Add Rust target
-        run: rustup target add "${{ matrix.target }}"
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --target "${{ matrix.target }}"
+          rustup default 1.94.0
 
       - run: npm ci
+      - name: Verify release version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: npm run check:release
       - run: npm run lint
       - run: npm test
       - run: npm run build
@@ -63,6 +69,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum *.dmg > SHA256SUMS.txt
+
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -72,9 +83,14 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" artifacts/*.dmg --clobber --repo "$GH_REPO"
+            IS_DRAFT=$(gh release view "$TAG_NAME" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Refusing to replace assets on published release $TAG_NAME" >&2
+              exit 1
+            fi
+            gh release upload "$TAG_NAME" artifacts/*.dmg artifacts/SHA256SUMS.txt --clobber --repo "$GH_REPO"
           else
-            gh release create "$TAG_NAME" artifacts/*.dmg \
+            gh release create "$TAG_NAME" artifacts/*.dmg artifacts/SHA256SUMS.txt \
               --draft \
               --notes "Local-first macOS build. This release uses ad-hoc signing and is not notarized." \
               --repo "$GH_REPO" \

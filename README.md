@@ -45,7 +45,7 @@ Parkingはアプリ内のナビゲーションに加え、デフォルトで `Op
 
 ## アーキテクチャ
 
-- **Rust**: タスク状態遷移の許可、Today日付の扱い、Recoveryを含む起動時の日次フロー判定
+- **Rust**: タスク状態遷移の許可、原子的なSQLite更新、Undo整合性、Recoveryを含む起動時の日次フロー判定
 - **React / TypeScript**: 画面、入力、キーボード操作、Repositoryアダプタ
 - **SQLite**: Tauri SQL plugin経由のローカル永続化とdecision履歴
 
@@ -81,6 +81,8 @@ npm run tauri build
 
 - `v*` タグのpush
 - GitHub Actionsの手動実行
+
+タグは3つのバージョン定義と一致する必要があります。生成したDMGには `SHA256SUMS.txt` を添付し、公開済みReleaseのバイナリは再実行で上書きしません。
 
 ## v0.1の既知の制約
 

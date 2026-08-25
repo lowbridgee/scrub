@@ -15,6 +15,7 @@
 body { margin: 0; min-width: 760px; min-height: 100vh; background: var(--paper); }
 button, input { font: inherit; }
 button { color: inherit; }
+button:disabled { cursor: default; opacity: .45; }
 button:focus-visible, input:focus-visible { outline: 2px solid #6e6a61; outline-offset: 2px; }
 .boot { min-height: 100vh; display: grid; place-items: center; letter-spacing: .4em; font-size: 13px; }
 .app-shell { min-height: 100vh; display: grid; grid-template-columns: 230px 1fr; }
@@ -33,6 +34,8 @@ kbd { border: 1px solid var(--line); background: var(--white); color: var(--ink)
 .main { grid-column: 2; min-height: 100vh; }
 .warning-banner, .recovery-banner { width: 100%; border: 0; border-bottom: 1px solid #cfc7aa; background: #ece6cc; color: #5f5738; padding: 10px 22px; font-size: 12px; text-align: center; }
 .warning-banner button { margin-left: 14px; border: 0; background: transparent; text-decoration: underline; cursor: pointer; }
+.mutation-error { border-bottom: 1px solid #c98f86; background: #f5dfdb; color: #6f2f27; padding: 10px 22px; font-size: 12px; display: flex; justify-content: center; gap: 14px; align-items: center; }
+.mutation-error button { border: 0; background: transparent; color: inherit; text-decoration: underline; cursor: pointer; }
 .recovery-banner { display: block; cursor: pointer; }
 .page { width: min(830px, calc(100vw - 300px)); margin: 0 auto; padding: 68px 20px 80px; }
 .page-header { border-bottom: 1px solid var(--line); padding-bottom: 26px; margin-bottom: 34px; }

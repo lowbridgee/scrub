@@ -27,6 +27,8 @@ export interface Decision {
   toState: TaskState;
   createdAt: string;
   revertsDecisionId: string | null;
+  previousTodayDate: string | null;
+  previousTodayOrder: number | null;
 }
 
 export interface DailySession {

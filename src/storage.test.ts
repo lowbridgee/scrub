@@ -1,9 +1,23 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type Database from '@tauri-apps/plugin-sql';
-import { MemoryRepository, SqliteRepository } from './storage';
+import { MemoryRepository, SqliteRepository, type AtomicPersistence } from './storage';
+import type { Decision } from './types';
+
+const decision = (values: Partial<Decision> = {}): Decision => ({
+  id: 'decision', taskId: 'task', localDate: '2026-08-25', phase: 'morning',
+  fromState: 'later', toState: 'today', createdAt: '2026-08-25T00:00:00.000Z',
+  revertsDecisionId: null, previousTodayDate: null, previousTodayOrder: null, ...values,
+});
+
+const atomicBridge = (transitionTask = vi.fn(async () => decision())): AtomicPersistence => ({
+  transitionTask,
+  undoDecision: vi.fn(async () => decision({ phase: 'undo', revertsDecisionId: 'decision' })),
+  touchTrickle: vi.fn(async () => undefined),
+  completeOnboarding: vi.fn(async () => undefined),
+});
 
 describe('task transitions', () => {
-  it('does not use connection-scoped SQL transactions through the pooled Tauri adapter', async () => {
+  it('delegates compound writes to one atomic Rust command', async () => {
     const statements: string[] = [];
     const database = {
       select: async () => [{
@@ -13,14 +27,14 @@ describe('task transitions', () => {
       }],
       execute: async (query: string) => { statements.push(query); return { rowsAffected: 1, lastInsertId: 0 }; },
     } as unknown as Database;
-    const repo = new SqliteRepository(database);
+    const transitionTask = vi.fn(async () => decision());
+    const repo = new SqliteRepository(database, atomicBridge(transitionTask));
 
     await repo.transitionTask('task', 'today', { phase: 'morning', localDate: '2026-08-25', todayOrder: 0 });
 
-    expect(statements).toHaveLength(2);
-    expect(statements.some((query) => /^(BEGIN|COMMIT|ROLLBACK)/.test(query))).toBe(false);
-    expect(statements[0]).toContain('UPDATE tasks');
-    expect(statements[1]).toContain('INSERT INTO decisions');
+    expect(statements).toHaveLength(0);
+    expect(transitionTask).toHaveBeenCalledOnce();
+    expect(transitionTask).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task', toState: 'today' }));
   });
 
   it('moves Later through Morning and does not show a Later decision twice that day', async () => {
@@ -47,6 +61,23 @@ describe('task transitions', () => {
     await repo.transitionTask(second.id, 'later', { phase: 'manual', localDate: '2026-08-25' });
     const states = (await repo.listTasks()).map((item) => item.state);
     expect(states).toContain('done'); expect(states).toContain('later');
+  });
+
+  it('restores the original Today date and order when a decision is undone', async () => {
+    const repo = new MemoryRepository();
+    const task = await repo.addTask('Return', 'later');
+    await repo.transitionTask(task.id, 'today', { phase: 'morning', localDate: '2026-08-25', todayOrder: 3 });
+    const moved = await repo.transitionTask(task.id, 'later', { phase: 'manual', localDate: '2026-08-25' });
+    await repo.undoDecision(moved.id, '2026-08-25');
+    expect((await repo.listTasks())[0]).toMatchObject({ state: 'today', todayDate: '2026-08-25', todayOrder: 3 });
+  });
+
+  it('completes onboarding only once', async () => {
+    const repo = new MemoryRepository();
+    await repo.completeOnboarding(['First'], 'Write', 'Draft three lines');
+    await repo.completeOnboarding(['First'], 'Write', 'Draft three lines');
+    expect(await repo.listTasks()).toHaveLength(1);
+    expect(await repo.listTrickles()).toHaveLength(1);
   });
 
   it('captures Parking and records an explicit midday override', async () => {

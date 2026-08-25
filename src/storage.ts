@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import Database from '@tauri-apps/plugin-sql';
 import { nowIso } from './date';
 import { planTaskTransition } from './services/taskDomain';
@@ -32,6 +32,7 @@ export interface Repository {
   completeSession(localDate: string, phase: 'morning' | 'evening'): Promise<void>;
   getSetting(key: string): Promise<string | null>;
   setSetting(key: string, value: string): Promise<void>;
+  completeOnboarding(laterTitles: string[], direction: string, nextStep: string): Promise<void>;
   listTrickles(includeArchived?: boolean): Promise<Trickle[]>;
   addTrickle(title: string, nextStep: string): Promise<Trickle>;
   updateTrickle(id: string, title: string, nextStep: string | null): Promise<void>;
@@ -90,6 +91,8 @@ export class MemoryRepository implements Repository {
     if (!task) throw new Error('Task not found');
     const plan = await planTaskTransition({ task, toState: state, phase: options.phase, localDate: options.localDate, todayOrder: options.todayOrder });
     const fromState = task.state;
+    const previousTodayDate = task.todayDate;
+    const previousTodayOrder = task.todayOrder;
     const at = nowIso();
     task.state = state;
     task.updatedAt = at;
@@ -100,6 +103,7 @@ export class MemoryRepository implements Repository {
     const decision: Decision = {
       id: uid(), taskId: id, localDate: options.localDate, phase: options.phase,
       fromState, toState: state, createdAt: at, revertsDecisionId: null,
+      previousTodayDate, previousTodayOrder,
     };
     this.state.decisions.push(decision); this.changed(); return { ...decision };
   }
@@ -116,10 +120,12 @@ export class MemoryRepository implements Repository {
     task.updatedAt = at;
     task.completedAt = original.fromState === 'done' ? at : null;
     task.deletedAt = original.fromState === 'deleted' ? at : null;
-    if (original.fromState !== 'today') { task.todayDate = null; task.todayOrder = null; }
+    task.todayDate = original.previousTodayDate;
+    task.todayOrder = original.previousTodayOrder;
     const undo: Decision = {
       id: uid(), taskId: task.id, localDate, phase: 'undo', fromState: current,
       toState: original.fromState, createdAt: at, revertsDecisionId: decisionId,
+      previousTodayDate: null, previousTodayOrder: null,
     };
     this.state.decisions.push(undo); this.changed(); return { ...undo };
   }
@@ -166,6 +172,23 @@ export class MemoryRepository implements Repository {
 
   async getSetting(key: string) { return this.state.settings[key] ?? null; }
   async setSetting(key: string, value: string) { this.state.settings[key] = value; this.changed(); }
+
+  async completeOnboarding(laterTitles: string[], direction: string, nextStep: string) {
+    if (this.state.settings.onboarding_complete === 'true') return;
+    const at = nowIso();
+    for (const title of laterTitles) {
+      this.state.tasks.push({
+        id: uid(), title, state: 'later', source: 'onboarding', todayDate: null, todayOrder: null,
+        createdAt: at, updatedAt: at, completedAt: null, deletedAt: null,
+      });
+    }
+    this.state.trickles.push({
+      id: uid(), title: direction, nextStep, status: 'active', lastTouchedAt: null,
+      createdAt: at, updatedAt: at,
+    });
+    this.state.settings.onboarding_complete = 'true';
+    this.changed();
+  }
 
   async listTrickles(includeArchived = false) {
     return this.state.trickles
@@ -226,11 +249,30 @@ class LocalRepository extends MemoryRepository {
 
 type Row = Record<string, string | number | null>;
 
+export interface AtomicPersistence {
+  transitionTask(input: {
+    taskId: string; toState: TaskState; phase: DecisionPhase; localDate: string;
+    requestedTodayOrder: number | null; decisionId: string; at: string;
+  }): Promise<Decision>;
+  undoDecision(input: { decisionId: string; undoId: string; localDate: string; at: string }): Promise<Decision>;
+  touchTrickle(input: { trickleId: string; touchId: string; mode: TouchMode; nextStep: string | null; at: string }): Promise<void>;
+  completeOnboarding(input: { tasks: Array<{ id: string; title: string }>; trickleId: string; direction: string; nextStep: string; at: string }): Promise<void>;
+}
+
+const tauriAtomicPersistence: AtomicPersistence = {
+  transitionTask: (input) => invoke('transition_task_atomic', { input }),
+  undoDecision: (input) => invoke('undo_decision_atomic', { input }),
+  touchTrickle: (input) => invoke('touch_trickle_atomic', { input }),
+  completeOnboarding: (input) => invoke('complete_onboarding_atomic', { input }),
+};
+
 export class SqliteRepository implements Repository {
   private db!: Database;
+  private readonly atomic: AtomicPersistence;
 
-  constructor(database?: Database) {
+  constructor(database?: Database, atomic: AtomicPersistence = tauriAtomicPersistence) {
     if (database) this.db = database;
+    this.atomic = atomic;
   }
 
   async init() { if (!this.db) this.db = await Database.load('sqlite:scrub.db'); }
@@ -249,6 +291,8 @@ export class SqliteRepository implements Repository {
       id: String(row.id), taskId: String(row.task_id), localDate: String(row.local_date),
       phase: row.phase as DecisionPhase, fromState: row.from_state as TaskState, toState: row.to_state as TaskState,
       createdAt: String(row.created_at), revertsDecisionId: row.reverts_decision_id as string | null,
+      previousTodayDate: row.previous_today_date as string | null,
+      previousTodayOrder: row.previous_today_order as number | null,
     };
   }
 
@@ -264,31 +308,18 @@ export class SqliteRepository implements Repository {
   }
 
   async updateTaskTitle(id: string, title: string) {
-    await this.db.execute('UPDATE tasks SET title=?, updated_at=? WHERE id=?', [title, nowIso(), id]);
+    await this.db.execute('UPDATE tasks SET title=?, updated_at=?, revision=revision+1 WHERE id=?', [title, nowIso(), id]);
   }
 
   async transitionTask(id: string, state: TaskState, options: TransitionOptions) {
-    const rows = await this.db.select<Row[]>('SELECT * FROM tasks WHERE id=?', [id]);
-    if (!rows[0]) throw new Error('Task not found');
-    const task = this.mapTask(rows[0]); const at = nowIso(); const decisionId = uid();
-    const plan = await planTaskTransition({ task, toState: state, phase: options.phase, localDate: options.localDate, todayOrder: options.todayOrder });
-    await this.db.execute('UPDATE tasks SET state=?,today_date=?,today_order=?,updated_at=?,completed_at=?,deleted_at=? WHERE id=?', [state, plan.todayDate, plan.todayOrder, at, plan.markCompleted ? at : null, plan.markDeleted ? at : null, id]);
-    await this.db.execute('INSERT INTO decisions (id,task_id,local_date,phase,from_state,to_state,created_at,reverts_decision_id) VALUES (?,?,?,?,?,?,?,NULL)', [decisionId, id, options.localDate, options.phase, task.state, state, at]);
-    return { id: decisionId, taskId: id, localDate: options.localDate, phase: options.phase, fromState: task.state, toState: state, createdAt: at, revertsDecisionId: null };
+    return this.atomic.transitionTask({
+      taskId: id, toState: state, phase: options.phase, localDate: options.localDate,
+      requestedTodayOrder: options.todayOrder ?? null, decisionId: uid(), at: nowIso(),
+    });
   }
 
   async undoDecision(decisionId: string, localDate: string): Promise<Decision> {
-    const decisions = await this.db.select<Row[]>('SELECT * FROM decisions WHERE id=?', [decisionId]);
-    if (!decisions[0]) throw new Error('Decision not found');
-    const original = this.mapDecision(decisions[0]);
-    const reverted = await this.db.select<Row[]>('SELECT id FROM decisions WHERE reverts_decision_id=?', [decisionId]);
-    if (reverted.length) throw new Error('Decision already undone');
-    const tasks = await this.db.select<Row[]>('SELECT * FROM tasks WHERE id=?', [original.taskId]);
-    if (!tasks[0]) throw new Error('Task not found');
-    const task = this.mapTask(tasks[0]); const at = nowIso(); const undoId = uid();
-    await this.db.execute('UPDATE tasks SET state=?,today_date=?,today_order=?,updated_at=?,completed_at=?,deleted_at=? WHERE id=?', [original.fromState, original.fromState === 'today' ? task.todayDate : null, original.fromState === 'today' ? task.todayOrder : null, at, original.fromState === 'done' ? at : null, original.fromState === 'deleted' ? at : null, task.id]);
-    await this.db.execute('INSERT INTO decisions (id,task_id,local_date,phase,from_state,to_state,created_at,reverts_decision_id) VALUES (?,?,?,?,?,?,?,?)', [undoId, task.id, localDate, 'undo', task.state, original.fromState, at, decisionId]);
-    return { id: undoId, taskId: task.id, localDate, phase: 'undo', fromState: task.state, toState: original.fromState, createdAt: at, revertsDecisionId: decisionId };
+    return this.atomic.undoDecision({ decisionId, undoId: uid(), localDate, at: nowIso() });
   }
 
   async listDecisions(localDate?: string, phase?: DecisionPhase) {
@@ -334,6 +365,12 @@ export class SqliteRepository implements Repository {
   async setSetting(key: string, value: string) {
     await this.db.execute('INSERT INTO app_settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', [key, value]);
   }
+  async completeOnboarding(laterTitles: string[], direction: string, nextStep: string) {
+    await this.atomic.completeOnboarding({
+      tasks: laterTitles.map((title) => ({ id: uid(), title })),
+      trickleId: uid(), direction, nextStep, at: nowIso(),
+    });
+  }
 
   async listTrickles(includeArchived = false) {
     const rows = await this.db.select<Row[]>(`SELECT * FROM trickles ${includeArchived ? '' : "WHERE status='active'"} ORDER BY CASE WHEN last_touched_at IS NULL THEN 0 ELSE 1 END, last_touched_at, created_at`);
@@ -347,19 +384,14 @@ export class SqliteRepository implements Repository {
   }
 
   async updateTrickle(id: string, title: string, nextStep: string | null) {
-    await this.db.execute('UPDATE trickles SET title=?,next_step=?,updated_at=? WHERE id=?', [title, nextStep, nowIso(), id]);
+    await this.db.execute('UPDATE trickles SET title=?,next_step=?,updated_at=?,revision=revision+1 WHERE id=?', [title, nextStep, nowIso(), id]);
   }
   async setTrickleStatus(id: string, status: TrickleStatus) {
-    await this.db.execute('UPDATE trickles SET status=?,updated_at=? WHERE id=?', [status, nowIso(), id]);
+    await this.db.execute('UPDATE trickles SET status=?,updated_at=?,revision=revision+1 WHERE id=?', [status, nowIso(), id]);
   }
 
   async touchTrickle(id: string, mode: TouchMode, nextStep?: string | null) {
-    const rows = await this.db.select<Row[]>('SELECT next_step FROM trickles WHERE id=?', [id]);
-    if (!rows[0]) throw new Error('Trickle not found');
-    const previous = rows[0].next_step as string | null; const at = nowIso();
-    const next = mode === 'step_completed' ? (nextStep ?? null) : previous;
-    await this.db.execute('UPDATE trickles SET next_step=?,last_touched_at=?,updated_at=? WHERE id=?', [next, at, at, id]);
-    await this.db.execute('INSERT INTO trickle_touches (id,trickle_id,mode,previous_next_step,next_next_step,note,touched_at) VALUES (?,?,?,?,?,NULL,?)', [uid(), id, mode, previous, next, at]);
+    await this.atomic.touchTrickle({ trickleId: id, touchId: uid(), mode, nextStep: nextStep ?? null, at: nowIso() });
   }
 
   async listTouches(trickleId: string) {
